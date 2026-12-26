@@ -29,6 +29,9 @@ afterAll(async () => {
 // receive our requests
 const TEST_HOSTNAME = "127.0.0.1";
 
+const UPSTREAM_ERROR_PATTERN =
+	/^Failed to authenticate with upstream service \(request ID: [\w-]+\)$/;
+
 const startApp = async (app: Hono) => {
 	let server: ServerType;
 	const url = await new Promise<URL>((resolve) => {
@@ -362,7 +365,9 @@ describe("createServer", () => {
 			),
 		);
 		expect(response.status).toBe(502);
-		expect(await response.text()).toMatch(/^Error: .*ECONNREFUSED/);
+		expect(await response.text()).toMatch(
+			/^Error: identity provider unreachable \(request ID: [\w-]+\)$/,
+		);
 	});
 
 	it("returns 504 if the token endpoint times out", async () => {
@@ -373,7 +378,9 @@ describe("createServer", () => {
 			),
 		);
 		expect(response.status).toBe(504);
-		expect(await response.text()).toBe("Error: identity provider timed out");
+		expect(await response.text()).toMatch(
+			/^Error: identity provider timed out \(request ID: [\w-]+\)$/,
+		);
 	});
 
 	it("returns an error if the state does not match", async () => {
@@ -400,9 +407,7 @@ describe("createServer", () => {
 		);
 
 		expect(authorizeResponse.status).toBe(502);
-		expect(await authorizeResponse.text()).toBe(
-			`Failed to authenticate with upstream service: 502`,
-		);
+		expect(await authorizeResponse.text()).toMatch(UPSTREAM_ERROR_PATTERN);
 	});
 
 	it("handles upstream errors", async () => {
@@ -417,7 +422,37 @@ describe("createServer", () => {
 		);
 
 		expect(authorizeResponse.status).toBe(502);
-		expect(await authorizeResponse.text()).toMatch(/config not found/);
+		expect(await authorizeResponse.text()).toMatch(UPSTREAM_ERROR_PATTERN);
+	});
+
+	it("does not return the details of unexpected errors", async () => {
+		let isConfigBroken = false;
+		const servers = await createTestServers({
+			getHostConfig: async () => {
+				if (isConfigBroken) {
+					throw new Error("internal detail");
+				}
+				return {
+					getUpstreamCookies: async () =>
+						createUpstreamResponse(200, ["sid=1"]),
+					validateUpstreamSession: async () => true,
+				};
+			},
+		});
+		const { authorizeResponse } = await completeOauth2Flow(servers);
+
+		isConfigBroken = true;
+		const response = await servers.fetchForwardAuth(undefined, {
+			headers: {
+				cookie: getClientCookieHeader(
+					getCookiesFromResponse(authorizeResponse),
+				),
+			},
+		});
+		expect(response.status).toBe(500);
+		expect(await response.text()).toMatch(
+			/^An unexpected error occurred \(request ID: [\w-]+\)$/,
+		);
 	});
 
 	it("handles upstream revalidation", async () => {
@@ -551,7 +586,7 @@ describe("createServer", () => {
 		expect(await logoutResponse.text()).toBe(
 			`Logged out successfully. Go to ${testServers.server.url.origin} to log in again.`,
 		);
-		expect(logoutResponse.headers.get("Clear-Site-Data")).toBe('"cookies"');
+		expect(logoutResponse.headers.get("Clear-Site-Data")).toBeNull();
 
 		// ...and logging out must delete the server-side session, not just the cookie
 		expect(
@@ -559,6 +594,25 @@ describe("createServer", () => {
 				.prepare("SELECT id FROM session WHERE id = ?")
 				.get(sessionId),
 		).toBeUndefined();
+	});
+
+	it("rejects cross-site logout requests", async () => {
+		const { authorizeResponse } = await completeOauth2Flow(testServers);
+		const cookie = getClientCookieHeader(
+			getCookiesFromResponse(authorizeResponse),
+		);
+
+		const logoutResponse = await testServers.fetchForwardAuth(
+			new URL("/oauth2/logout", testServers.server.url),
+			{ headers: { cookie, "sec-fetch-site": "cross-site" } },
+		);
+		expect(logoutResponse.status).toBe(403);
+		expect(logoutResponse.headers.getSetCookie()).toEqual([]);
+
+		const response = await testServers.fetchForwardAuth(undefined, {
+			headers: { cookie },
+		});
+		expect(response.status).toBe(200);
 	});
 
 	it.each([
@@ -762,9 +816,7 @@ describe("createServer", () => {
 				async () => false,
 			);
 			expect(authorizeResponse.status).toBe(502);
-			expect(await authorizeResponse.text()).toBe(
-				`Failed to authenticate with upstream service: ${status}`,
-			);
+			expect(await authorizeResponse.text()).toMatch(UPSTREAM_ERROR_PATTERN);
 			expect(sessionCookie).toBeUndefined();
 		},
 	);

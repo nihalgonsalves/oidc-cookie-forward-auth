@@ -93,10 +93,6 @@ services:
       - ./config/:/var/lib/oidc/config
     expose:
       - 3000
-    labels:
-      traefik.enable: true
-      traefik.http.middlewares.oidc-cookie-forward-auth.forwardauth.address: http://oidc-cookie-forward-auth:3000/oauth2/traefik
-      traefik.http.middlewares.oidc-cookie-forward-auth.forwardauth.authResponseHeaders: cookie
 
   whoami:
     depends_on:
@@ -109,6 +105,10 @@ services:
       traefik.http.routers.whoami.rule: Host(`whoami.$DOMAIN`)
       traefik.http.routers.whoami.entrypoints: websecure
       traefik.http.routers.whoami.middlewares: oidc-cookie-forward-auth
+      # Defined here and not on the forward-auth container, as Traefik would
+      # create a public router for it if it had `traefik.enable`
+      traefik.http.middlewares.oidc-cookie-forward-auth.forwardauth.address: http://oidc-cookie-forward-auth:3000/oauth2/traefik
+      traefik.http.middlewares.oidc-cookie-forward-auth.forwardauth.authResponseHeaders: cookie
 
 volumes:
   pocket-id-db:
