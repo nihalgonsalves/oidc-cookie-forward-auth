@@ -65,8 +65,8 @@ For example, if you have `https://whoami.example.com`, set your `DOMAIN_BASE` to
    list all the hosts, or create a client per host (as well as a forward-auth
    container and middleware per host).
 
-1. Add the forward-auth container and the middleware to the service you want to
-   protect:
+1. Add the forward-auth container. Don't set `traefik.enable` on it, as Traefik
+   would then create a public router for it:
 
    ```yaml
    services:
@@ -97,16 +97,17 @@ For example, if you have `https://whoami.example.com`, set your `DOMAIN_BASE` to
          - ./config/:/var/lib/oidc/config
        expose:
          - 3000
-       labels:
-         traefik.enable: true
-         traefik.http.middlewares.oidc-cookie-forward-auth.forwardauth.address: http://oidc-cookie-forward-auth:3000/oauth2/traefik
-         traefik.http.middlewares.oidc-cookie-forward-auth.forwardauth.authResponseHeaders: cookie
 
    volumes:
      oidc-db:
    ```
 
-1. Add the middleware to the protected service:
+1. Define the middleware and add it to the protected service. If you protect
+   multiple services, define it on only one of them, and reference it from the
+   others. They depend on that container running, so pick one that stays up, or
+   define the middleware with Traefik's
+   [file provider](https://doc.traefik.io/traefik/providers/file/) and reference
+   it as `oidc-cookie-forward-auth@file`:
 
    ```yaml
    services:
@@ -121,7 +122,10 @@ For example, if you have `https://whoami.example.com`, set your `DOMAIN_BASE` to
          traefik.enable: true
          traefik.http.routers.whoami.rule: Host(`whoami.$DOMAIN`)
          traefik.http.routers.whoami.entrypoints: websecure
-         # <add this middleware>
+         # define the middleware (only once)
+         traefik.http.middlewares.oidc-cookie-forward-auth.forwardauth.address: http://oidc-cookie-forward-auth:3000/oauth2/traefik
+         traefik.http.middlewares.oidc-cookie-forward-auth.forwardauth.authResponseHeaders: cookie
+         # use the middleware (on every protected service)
          traefik.http.routers.whoami.middlewares: oidc-cookie-forward-auth
    ```
 

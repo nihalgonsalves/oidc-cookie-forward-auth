@@ -2,6 +2,7 @@ import { serve, type ServerType } from "@hono/node-server";
 import { structuredLogger } from "@hono/structured-logger";
 import { Hono, type Context } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
+import { HTTPException } from "hono/http-exception";
 import { requestId } from "hono/request-id";
 import type { CookieOptions } from "hono/utils/cookie";
 import * as client from "openid-client";
@@ -10,7 +11,7 @@ import * as setCookieParser from "set-cookie-parser";
 import { z } from "zod";
 
 import type { SessionDatabase } from "./db.ts";
-import { generateSessionToken } from "./util.ts";
+import { generateSessionToken, serializeError } from "./util.ts";
 
 type OIDCOptions = {
 	config: client.Configuration;
@@ -107,15 +108,20 @@ const loginToUpstream = async (
 	const response = await hostConfig.getUpstreamCookies();
 	const cookies = parseUpstreamCookies(response);
 
+	if (response.status >= 400) {
+		throw new Error(`Upstream login failed with status ${response.status}`);
+	}
+
 	// Login forms often respond with the same status on success and failure, so
 	// check that the session works
 	if (
-		response.status >= 400 ||
 		!(await hostConfig.validateUpstreamSession({
 			Cookie: getCookieHeader(cookies),
 		}))
 	) {
-		throw new Error(String(response.status));
+		throw new Error(
+			`Upstream session is invalid after login with status ${response.status}`,
+		);
 	}
 
 	return cookies;
@@ -196,10 +202,10 @@ export const createServer = async ({
 					await getHostConfig(forwardedUrl.hostname),
 				);
 			} catch (error) {
-				return c.text(
-					`Failed to authenticate with upstream service: ${error instanceof Error ? error.message : "Unknown Error"}`,
-					502,
-				);
+				throw new HTTPException(502, {
+					message: "Failed to authenticate with upstream service",
+					cause: error,
+				});
 			}
 
 			const maxAge = Math.min(
@@ -231,24 +237,18 @@ export const createServer = async ({
 			if (e instanceof TypeError && e.message === "fetch failed") {
 				// Network-level failure calling the provider (DNS, connection, TLS).
 				// Other TypeErrors are misuse/config errors and fall through to 500.
-				const cause = e.cause;
-				const detail =
-					cause instanceof Error
-						? cause.message ||
-							// AggregateError with an empty message but a `code`
-							("code" in cause && typeof cause.code === "string"
-								? cause.code
-								: "")
-						: "";
-				return c.text(`Error: ${detail || "Unknown"}`, 502);
+				throw new HTTPException(502, {
+					message: "Error: identity provider unreachable",
+					cause: e,
+				});
 			}
 			if (e instanceof client.ClientError && e.code === "OAUTH_TIMEOUT") {
-				return c.text("Error: identity provider timed out", 504);
+				throw new HTTPException(504, {
+					message: "Error: identity provider timed out",
+					cause: e,
+				});
 			}
-			return c.text(
-				`An unexpected error occurred: ${e instanceof Error ? e.message : "Unknown"}`,
-				500,
-			);
+			throw e;
 		}
 	};
 
@@ -285,7 +285,7 @@ export const createServer = async ({
 		return c.body("OK", 200, headers);
 	};
 
-	const rootLogger = pino();
+	const rootLogger = pino({ serializers: { err: serializeError } });
 
 	const app = new Hono();
 
@@ -325,6 +325,19 @@ export const createServer = async ({
 		}),
 	);
 
+	// Error details can contain internal addresses and paths, so they are only
+	// logged (above). The request ID in the response helps to find them.
+	app.onError((err, c) => {
+		const isHTTPException = err instanceof HTTPException;
+		const message = isHTTPException
+			? err.message
+			: "An unexpected error occurred";
+		return c.text(
+			`${message} (request ID: ${c.var.requestId})`,
+			isHTTPException ? err.status : 500,
+		);
+	});
+
 	app.get("/healthz", (c) => c.text("OK", 200));
 
 	app.all(forwardAuthPath, async (c) => {
@@ -346,6 +359,12 @@ export const createServer = async ({
 		}
 
 		if (forwardedUrl.pathname === logoutPath) {
+			// Other sites must not be able to log users out. Browsers that don't send
+			// this header are let through.
+			if (c.req.header("sec-fetch-site") === "cross-site") {
+				return c.text("Cross-site logout requests are not allowed.", 403);
+			}
+
 			const sessionToken = getCookie(c, SESSION_COOKIE_NAME);
 			if (sessionToken) {
 				db.invalidateSession(sessionToken);
@@ -356,7 +375,6 @@ export const createServer = async ({
 				`Logged out successfully. Go to ${forwardedUrl.origin} to log in again.`,
 				// A 2xx would make forward-auth let the request through, so use 401
 				401,
-				{ "Clear-Site-Data": '"cookies"' },
 			);
 		}
 

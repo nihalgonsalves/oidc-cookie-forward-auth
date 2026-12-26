@@ -74,6 +74,21 @@ test("logs out", async ({ page, context }) => {
 	await expectDexLogin(page);
 });
 
+test("does not let another site log the user out", async ({ page }) => {
+	await logIn(page);
+
+	await page.goto(DEX_URL);
+	await page.evaluate((url) => {
+		location.href = url;
+	}, `${APP_URL}oauth2/logout`);
+	await expect(
+		page.getByText("Cross-site logout requests are not allowed."),
+	).toBeVisible();
+
+	await page.goto(APP_URL);
+	await expectLoggedIn(page);
+});
+
 test("requires a new login once the upstream session ends", async ({
 	page,
 }) => {
