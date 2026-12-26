@@ -122,6 +122,45 @@ test("does not accept a session from another host", async ({
 	await expectDexLogin(page);
 });
 
+const expireSessions = () => {
+	compose(
+		"exec",
+		"forward-auth",
+		"/nodejs/bin/node",
+		"-e",
+		`new (require("node:sqlite").DatabaseSync)("/var/lib/oidc/db/sessions.db")
+			.exec("UPDATE session SET refresh_at = 0, expires_at = 0")`,
+	);
+};
+
+test("extends the session as long as the provider allows it", async ({
+	page,
+}) => {
+	await logIn(page);
+
+	expireSessions();
+	await page.goto(APP_URL);
+	await expect(page).toHaveURL(APP_URL);
+	await expectLoggedIn(page);
+
+	// Again, as the provider rotated the refresh token
+	expireSessions();
+	await page.goto(APP_URL);
+	await expect(page).toHaveURL(APP_URL);
+	await expectLoggedIn(page);
+
+	compose(
+		"exec",
+		"dex-db",
+		"psql",
+		"--username=postgres",
+		"--command=DELETE FROM refresh_token",
+	);
+	expireSessions();
+	await page.goto(APP_URL);
+	await expectDexLogin(page);
+});
+
 test("keeps sessions when the container is replaced", async ({ page }) => {
 	await logIn(page);
 

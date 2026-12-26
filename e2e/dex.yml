@@ -1,7 +1,16 @@
 issuer: https://dex.idp.test:8443
 
+# TODO: go back to `type: memory` and remove dex-db after Dex v2.46.1, which
+# deadlocks on refreshes: https://github.com/dexidp/dex/pull/4991
 storage:
-  type: memory
+  type: postgres
+  config:
+    host: dex-db
+    database: postgres
+    user: postgres
+    password: postgres
+    ssl:
+      mode: disable
 
 web:
   http: 0.0.0.0:5556

@@ -31,7 +31,22 @@ services:
       interval: 1s
       retries: 30
 
+  dex-db:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_PASSWORD: postgres
+    tmpfs:
+      - /var/lib/postgresql
+    healthcheck:
+      # Uses TCP, as the server only listens on a socket while initializing
+      test: ["CMD", "pg_isready", "--host=127.0.0.1", "--username=postgres"]
+      interval: 1s
+      retries: 30
+
   dex:
+    depends_on:
+      dex-db:
+        condition: service_healthy
     image: ghcr.io/dexidp/dex:v2.46.1
     command: ["dex", "serve", "/etc/dex/config.yml"]
     volumes:
@@ -59,6 +74,7 @@ services:
       CLIENT_ID: e2e-client
       CLIENT_SECRET: e2e-secret
       OIDC_ISSUER_CONFIG_URL: https://dex.idp.test:8443
+      OIDC_SCOPES: openid offline_access
       SQLITE_PATH: /var/lib/oidc/db/sessions.db
       DOMAIN_BASE: .example.test
       NODE_EXTRA_CA_CERTS: /certs/cert.pem
