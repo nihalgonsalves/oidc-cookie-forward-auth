@@ -82,7 +82,7 @@ services:
     env_file:
       - .env.oidc-cookie-forward-auth
     environment:
-      SQLITE_DB: /var/lib/oidc/db/sessions.db
+      SQLITE_PATH: /var/lib/oidc/db/sessions.db
       OIDC_ISSUER_CONFIG_URL: "https://auth.$DOMAIN/.well-known/openid-configuration"
       DOMAIN_BASE: .$DOMAIN
     volumes:

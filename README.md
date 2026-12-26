@@ -31,14 +31,14 @@ the forward-auth middleware.
 
 #### Environment variables
 
-| Name                   | Description                                                                          |
-| ---------------------- | ------------------------------------------------------------------------------------ |
-| CLIENT_ID              | OAuth2 Client ID                                                                     |
-| CLIENT_SECRET          | OAuth2 Client Secret                                                                 |
-| OIDC_ISSUER_CONFIG_URL | Fully qualified OIDC issuer URL, e.g. `https://auth.example.com/`                    |
-| SQLITE_PATH            | Database file, e.g. `/var/lib/oidc/db/sessions.db`, defaults to in-memory if not set |
-| DOMAIN_BASE            | Base domain, used to shorten the config filenames                                    |
-| UNSAFE_COOKIE_INSECURE | Can be set to `true` or `1` to enable using insecure session cookies                 |
+| Name                   | Description                                                                     |
+| ---------------------- | ------------------------------------------------------------------------------- |
+| CLIENT_ID              | OAuth2 Client ID                                                                |
+| CLIENT_SECRET          | OAuth2 Client Secret                                                            |
+| OIDC_ISSUER_CONFIG_URL | Fully qualified OIDC issuer URL, e.g. `https://auth.example.com/`               |
+| SQLITE_PATH            | Database file, must be in `/var/lib/oidc/db/`, defaults to in-memory if not set |
+| DOMAIN_BASE            | Base domain, used to shorten the config filenames                               |
+| UNSAFE_COOKIE_INSECURE | Can be set to `true` or `1` to enable using insecure session cookies            |
 
 #### Configuration files
 
@@ -88,7 +88,7 @@ For example, if you have `https://whoami.example.com`, set your `DOMAIN_BASE` to
        environment:
          # you can omit this and the DB volume if you'd like sessions not to
          # be persisted across container restarts
-         SQLITE_DB: /var/lib/oidc/db/sessions.db
+         SQLITE_PATH: /var/lib/oidc/db/sessions.db
          OIDC_ISSUER_CONFIG_URL: "https://auth.example.com/.well-known/openid-configuration"
          DOMAIN_BASE: ".example.com"
        volumes:
