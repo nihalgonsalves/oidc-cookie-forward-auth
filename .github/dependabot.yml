@@ -16,6 +16,18 @@ updates:
       node:
         patterns:
           - "*"
+  - package-ecosystem: "docker-compose"
+    directories:
+      - "/e2e"
+      - "/docs/example"
+    schedule:
+      interval: "monthly"
+    cooldown:
+      default-days: 7
+    groups:
+      compose:
+        patterns:
+          - "*"
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:

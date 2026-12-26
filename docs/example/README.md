@@ -8,13 +8,17 @@
 1. Add the environment variables required for the ACME provider in
    `.env.traefik`
 
+1. Set `ENCRYPTION_KEY` in `.env.pocket-id` to the output of
+   `openssl rand -base64 32`
+
 1. Start Pocket ID
 
    ```sh
    docker compose up -d traefik pocket-id
    ```
 
-   Then navigate to `/setup`, set up a user account, and create a new client.
+   Then open Pocket ID, e.g. <https://auth.example.com>, set up a user account,
+   and create a new client.
 
    Enter those values in `.env.oidc-cookie-forward-auth`
 

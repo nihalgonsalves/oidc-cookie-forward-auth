@@ -1,0 +1,80 @@
+name: oidc-cookie-forward-auth-e2e
+
+services:
+  traefik:
+    depends_on:
+      dex:
+        condition: service_healthy
+    image: traefik:3.8
+    command:
+      - --providers.file.filename=/etc/traefik/dynamic.yml
+      - --entrypoints.websecure.address=:8443
+      - --entrypoints.websecure.http.tls=true
+    volumes:
+      - ./traefik/dynamic.yml:/etc/traefik/dynamic.yml:ro
+      - ./.certs:/certs:ro
+    ports:
+      - "127.0.0.1:8443:8443"
+    networks:
+      default:
+        aliases:
+          # The issuer URL must be the same for the browser and forward-auth
+          - dex.idp.test
+    healthcheck:
+      # forward-auth needs the issuer to be reachable on startup
+      test:
+        - CMD
+        - wget
+        - -qO-
+        - --no-check-certificate
+        - https://dex.idp.test:8443/.well-known/openid-configuration
+      interval: 1s
+      retries: 30
+
+  dex:
+    image: ghcr.io/dexidp/dex:v2.46.1
+    command: ["dex", "serve", "/etc/dex/config.yml"]
+    volumes:
+      - ./dex.yml:/etc/dex/config.yml:ro
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "wget",
+          "-qO-",
+          "http://localhost:5556/.well-known/openid-configuration",
+        ]
+      interval: 1s
+      retries: 30
+
+  forward-auth:
+    depends_on:
+      traefik:
+        condition: service_healthy
+    build: ..
+    read_only: true
+    cap_drop: [all]
+    security_opt: [no-new-privileges:true]
+    environment:
+      CLIENT_ID: e2e-client
+      CLIENT_SECRET: e2e-secret
+      OIDC_ISSUER_CONFIG_URL: https://dex.idp.test:8443
+      SQLITE_PATH: /var/lib/oidc/db/sessions.db
+      DOMAIN_BASE: .example.test
+      NODE_EXTRA_CA_CERTS: /certs/cert.pem
+    volumes:
+      - db:/var/lib/oidc/db
+      - ./config:/var/lib/oidc/config:ro
+      - ./.certs/cert.pem:/certs/cert.pem:ro
+    healthcheck:
+      interval: 1s
+
+  upstream:
+    image: node:26-slim
+    command: ["node", "/app/upstream.ts"]
+    init: true
+    volumes:
+      - ./upstream.ts:/app/upstream.ts:ro
+
+volumes:
+  db:
