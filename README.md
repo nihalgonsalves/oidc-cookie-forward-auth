@@ -38,6 +38,7 @@ the forward-auth middleware.
 | OIDC_ISSUER_CONFIG_URL | Fully qualified OIDC issuer URL, e.g. `https://auth.example.com/`               |
 | SQLITE_PATH            | Database file, must be in `/var/lib/oidc/db/`, defaults to in-memory if not set |
 | DOMAIN_BASE            | Base domain, used to shorten the config filenames                               |
+| OIDC_SCOPES            | Defaults to `openid`, see [Session lifetime](#session-lifetime)                 |
 | UNSAFE_COOKIE_INSECURE | Can be set to `true` or `1` to enable using insecure session cookies            |
 
 #### Configuration files
@@ -175,6 +176,20 @@ For example, if you have `https://whoami.example.com`, set your `DOMAIN_BASE` to
    Every subsequent request will be re-validated using
    `validateUpstreamSession`, and then the valid cookies will be sent to the
    reverse proxy to be provided to the origin request.
+
+## Session lifetime
+
+The OIDC provider decides how long a session lasts, via refresh tokens. By
+default, only the `openid` scope is requested:
+
+- [Pocket ID][pocket-id] issues refresh tokens with it, but only until the
+  Pocket ID session ends. The session here then ends too.
+- Many other providers only issue refresh tokens if you set
+  `OIDC_SCOPES="openid offline_access"`. You may have to allow this scope for
+  the client in the provider first.
+
+With `offline_access`, sessions also continue after the user signs out of the
+provider, as long as they still have access.
 
 ## Limitations
 

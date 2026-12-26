@@ -15,7 +15,7 @@ import { generateSessionToken, serializeError } from "./util.ts";
 
 type OIDCOptions = {
 	config: client.Configuration;
-	scopes: string[];
+	scope: string;
 };
 
 export type HostConfig = {
@@ -59,8 +59,8 @@ const UpstreamCookiesSchema = z.array(
 
 const OAUTH_FLOW_TTL = Temporal.Duration.from({ minutes: 10 });
 
-// The database decides when a session expires (and extends it on use), so the
-// browser cookie just has to outlive it. 400 days is the maximum allowed.
+// The database and the provider decide when a session expires, so the browser
+// cookie just has to outlive it. 400 days is the maximum allowed.
 const SESSION_COOKIE_MAX_AGE = Temporal.Duration.from({ hours: 24 * 400 });
 
 const isExpiredCookie = ({ maxAge, expires }: setCookieParser.Cookie) => {
@@ -152,13 +152,15 @@ export const createServer = async ({
 		? "__Host-Http-session"
 		: "session";
 
+	const rootLogger = pino({ serializers: { err: serializeError } });
+
 	const redirectToAuth = async (c: Context, forwardedUrl: URL) => {
 		const state = client.randomState();
 		const codeVerifier = client.randomPKCECodeVerifier();
 		const url = client.buildAuthorizationUrl(oidcOptions.config, {
 			response_type: "code",
 			redirect_uri: new URL(callbackPath, forwardedUrl.origin).toString(),
-			scope: oidcOptions.scopes.join(" "),
+			scope: oidcOptions.scope,
 			state,
 			code_challenge: await client.calculatePKCECodeChallenge(codeVerifier),
 			code_challenge_method: "S256",
@@ -189,10 +191,14 @@ export const createServer = async ({
 		}
 
 		try {
-			await client.authorizationCodeGrant(oidcOptions.config, forwardedUrl, {
-				expectedState: storedState,
-				pkceCodeVerifier: codeVerifier,
-			});
+			const tokens = await client.authorizationCodeGrant(
+				oidcOptions.config,
+				forwardedUrl,
+				{
+					expectedState: storedState,
+					pkceCodeVerifier: codeVerifier,
+				},
+			);
 
 			const token = generateSessionToken();
 
@@ -213,10 +219,11 @@ export const createServer = async ({
 				SESSION_COOKIE_MAX_AGE.total("seconds"),
 			);
 
-			db.createSession({
+			await db.createSession({
 				token,
 				host: forwardedUrl.hostname,
 				upstreamCookies: JSON.stringify(UpstreamCookiesSchema.parse(cookies)),
+				refreshToken: tokens.refresh_token,
 			});
 
 			setCookie(c, SESSION_COOKIE_NAME, token, {
@@ -252,17 +259,78 @@ export const createServer = async ({
 		}
 	};
 
+	// Returns whether the session can still be used
+	const refreshSession = async (
+		sessionToken: string,
+		host: string,
+	): Promise<boolean> => {
+		// Read again, as another request may have just used the refresh token
+		const session = await db.getSession(sessionToken, host);
+		if (session === null) {
+			return false;
+		}
+		const { refreshToken, isRefreshDue, isExpired } = session;
+		if (refreshToken === null || !isRefreshDue) {
+			return true;
+		}
+
+		try {
+			const tokens = await client.refreshTokenGrant(
+				oidcOptions.config,
+				refreshToken,
+			);
+			return await db.extendSession(
+				sessionToken,
+				tokens.refresh_token ?? refreshToken,
+			);
+		} catch (error) {
+			// E.g. user disabled (invalid_grant) or removed from a group (access_denied)
+			const isRefused =
+				error instanceof client.ResponseBodyError && error.status !== 429;
+			rootLogger.warn(
+				{ err: error, isRefused, isExpired },
+				"session refresh failed",
+			);
+
+			if (isRefused || isExpired) {
+				db.invalidateSession(sessionToken);
+				return false;
+			}
+			db.postponeRefresh(sessionToken);
+			return true;
+		}
+	};
+
+	// Refresh tokens are often single-use, so parallel requests share a refresh
+	const pendingRefreshes = new Map<string, Promise<boolean>>();
+
+	const refreshSessionOnce = async (
+		sessionToken: string,
+		host: string,
+	): Promise<boolean> => {
+		let refresh = pendingRefreshes.get(sessionToken);
+		if (!refresh) {
+			refresh = refreshSession(sessionToken, host).finally(() => {
+				pendingRefreshes.delete(sessionToken);
+			});
+			pendingRefreshes.set(sessionToken, refresh);
+		}
+		return refresh;
+	};
+
 	const handleOtherRequests = async (c: Context, forwardedUrl: URL) => {
 		const sessionToken = getCookie(c, SESSION_COOKIE_NAME);
 		if (!sessionToken) {
 			return redirectToAuth(c, forwardedUrl);
 		}
 
-		const session = db.validateSessionToken(
-			sessionToken,
-			forwardedUrl.hostname,
-		);
-		if (session === null) {
+		const { hostname } = forwardedUrl;
+		const session = await db.getSession(sessionToken, hostname);
+		if (
+			session === null ||
+			(session.isRefreshDue &&
+				!(await refreshSessionOnce(sessionToken, hostname)))
+		) {
 			deleteCookie(c, SESSION_COOKIE_NAME, mergedCookieOptions);
 			return redirectToAuth(c, forwardedUrl);
 		}
@@ -284,8 +352,6 @@ export const createServer = async ({
 
 		return c.body("OK", 200, headers);
 	};
-
-	const rootLogger = pino({ serializers: { err: serializeError } });
 
 	const app = new Hono();
 

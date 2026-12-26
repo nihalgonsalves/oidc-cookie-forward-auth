@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
+import { setTimeout } from "node:timers/promises";
 
 import { serve, type ServerType } from "@hono/node-server";
 import { Hono } from "hono";
 import * as client from "openid-client";
 import * as setCookieParser from "set-cookie-parser";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { createServer, type ServerOptions } from "./create-server.ts";
 import { encodeSessionToken, SessionDatabase } from "./db.ts";
@@ -91,9 +92,19 @@ type SimpleRequestInit = {
 	headers?: Record<string, string>;
 };
 
+const createTokenResponse = (refreshToken?: string) =>
+	Response.json({
+		access_token: "access",
+		token_type: "Bearer",
+		expires_in: 3600,
+		refresh_token: refreshToken,
+	});
+
 type OIDCOverrides = {
 	tokenEndpoint?: string;
 	timeout?: number;
+	issueRefreshToken?: boolean;
+	handleRefresh?: (refreshToken: string | null) => Promise<Response>;
 };
 
 const createTestServers = async (
@@ -101,6 +112,7 @@ const createTestServers = async (
 	oidcOverrides: OIDCOverrides = {},
 ) => {
 	const db = new DatabaseSync(":memory:");
+	const sessions = new SessionDatabase(db);
 
 	const oauth2App = new Hono();
 	let tokenRequest: URLSearchParams | undefined;
@@ -136,6 +148,13 @@ const createTestServers = async (
 		tokenRequest = new URLSearchParams(await c.req.text());
 		tokenRequestAuthorization = c.req.header("authorization");
 
+		if (tokenRequest.get("grant_type") === "refresh_token") {
+			return (
+				oidcOverrides.handleRefresh?.(tokenRequest.get("refresh_token")) ??
+				c.json({ error: "unsupported_grant_type" }, 400)
+			);
+		}
+
 		const codeVerifier = tokenRequest.get("code_verifier");
 		if (
 			!codeVerifier ||
@@ -148,13 +167,9 @@ const createTestServers = async (
 			);
 		}
 
-		return c.json({
-			access_token: "AAAA_ACCESS_TOKEN",
-			token_type: "Bearer",
-			expires_in: 3600,
-			refresh_token: "aaaa_refresh_token",
-			scope: "create",
-		});
+		return createTokenResponse(
+			oidcOverrides.issueRefreshToken === false ? undefined : "refresh-0",
+		);
 	});
 	const oauth2Server = await startApp(oauth2App);
 	cleanups.push(oauth2Server.stop);
@@ -190,9 +205,9 @@ const createTestServers = async (
 		}),
 		oidcOptions: {
 			config: oidcConfig,
-			scopes: ["openid", "email"],
+			scope: "openid email",
 		},
-		db: new SessionDatabase(db),
+		db: sessions,
 		...serverOverrides,
 	});
 	cleanups.push(async () => {
@@ -219,6 +234,7 @@ const createTestServers = async (
 		getTokenRequest: () => tokenRequest,
 		getTokenRequestAuthorization: () => tokenRequestAuthorization,
 		db,
+		sessions,
 	};
 };
 
@@ -501,6 +517,204 @@ describe("createServer", () => {
 				.prepare("SELECT id FROM session WHERE id = ?")
 				.get(sessionId),
 		).toBeUndefined();
+	});
+
+	const logInWithRefresh = async (oidcOverrides: OIDCOverrides) => {
+		const servers = await createTestServers({}, oidcOverrides);
+		const cookie = getClientCookieHeader(
+			getCookiesFromResponse(await completeOauth2FlowWithServers(servers)),
+		);
+
+		return {
+			sessions: servers.sessions,
+			fetchWithSession: async () =>
+				servers.fetchForwardAuth(undefined, { headers: { cookie } }),
+			logOut: async () =>
+				servers.fetchForwardAuth(
+					new URL("/oauth2/logout", servers.server.url),
+					{ headers: { cookie } },
+				),
+			makeRefreshDue: () => {
+				servers.db.exec("UPDATE session SET refresh_at = 0");
+			},
+			expire: () => {
+				servers.db.exec("UPDATE session SET refresh_at = 0, expires_at = 0");
+			},
+			countSessions: () =>
+				servers.db.prepare("SELECT id FROM session").all().length,
+		};
+	};
+
+	describe("session refresh", () => {
+		it("asks the provider only when a refresh is due, and rotates the token", async () => {
+			const usedTokens: (string | null)[] = [];
+			const session = await logInWithRefresh({
+				handleRefresh: async (refreshToken) => {
+					usedTokens.push(refreshToken);
+					return createTokenResponse(`refresh-${usedTokens.length}`);
+				},
+			});
+
+			expect((await session.fetchWithSession()).status).toBe(200);
+			expect(usedTokens).toEqual([]);
+
+			session.makeRefreshDue();
+			expect((await session.fetchWithSession()).status).toBe(200);
+			expect((await session.fetchWithSession()).status).toBe(200);
+			expect(usedTokens).toEqual(["refresh-0"]);
+
+			session.expire();
+			expect((await session.fetchWithSession()).status).toBe(200);
+			expect(usedTokens).toEqual(["refresh-0", "refresh-1"]);
+		});
+
+		it("keeps the refresh token if the provider does not rotate it", async () => {
+			const usedTokens: (string | null)[] = [];
+			const session = await logInWithRefresh({
+				handleRefresh: async (refreshToken) => {
+					usedTokens.push(refreshToken);
+					return createTokenResponse();
+				},
+			});
+
+			session.expire();
+			await session.fetchWithSession();
+			session.expire();
+			expect((await session.fetchWithSession()).status).toBe(200);
+			expect(usedTokens).toEqual(["refresh-0", "refresh-0"]);
+		});
+
+		it("shares a refresh between parallel requests", async () => {
+			let refreshCount = 0;
+			const session = await logInWithRefresh({
+				handleRefresh: async () => {
+					refreshCount += 1;
+					await setTimeout(100);
+					return createTokenResponse("refresh-1");
+				},
+			});
+
+			session.expire();
+			const responses = await Promise.all(
+				Array.from({ length: 5 }, async () => session.fetchWithSession()),
+			);
+			expect(responses.map(({ status }) => status)).toEqual([
+				200, 200, 200, 200, 200,
+			]);
+			expect(refreshCount).toBe(1);
+		});
+
+		it.each([
+			["invalid_grant", 400],
+			// Pocket ID's response if the user was removed from an allowed group
+			["access_denied", 403],
+		])("ends the session if the provider returns %s", async (error, status) => {
+			const session = await logInWithRefresh({
+				handleRefresh: async () => Response.json({ error }, { status }),
+			});
+
+			session.makeRefreshDue();
+			const response = await session.fetchWithSession();
+			expect(getRedirectLocation(response).pathname).toBe("/authorize");
+			expect(response.headers.get("cookie")).toBeNull();
+			expect(session.countSessions()).toBe(0);
+		});
+
+		it.each([
+			["a server error", async () => new Response("💥", { status: 503 })],
+			[
+				"rate limiting",
+				async () => Response.json({ error: "slow_down" }, { status: 429 }),
+			],
+		])(
+			"allows a session on %s until it expires",
+			async (_name, handleRefresh) => {
+				let refreshCount = 0;
+				const session = await logInWithRefresh({
+					handleRefresh: async () => {
+						refreshCount += 1;
+						return handleRefresh();
+					},
+				});
+
+				session.makeRefreshDue();
+				expect((await session.fetchWithSession()).status).toBe(200);
+				// Postponed, so the provider isn't asked again
+				expect((await session.fetchWithSession()).status).toBe(200);
+				expect(refreshCount).toBe(1);
+
+				session.expire();
+				const expiredResponse = await session.fetchWithSession();
+				expect(getRedirectLocation(expiredResponse).pathname).toBe(
+					"/authorize",
+				);
+				expect(expiredResponse.headers.get("cookie")).toBeNull();
+				expect(refreshCount).toBe(2);
+				expect(session.countSessions()).toBe(0);
+			},
+		);
+
+		it("does not allow a request if the user logs out during the refresh", async () => {
+			const refreshStarted = Promise.withResolvers<undefined>();
+			const loggedOut = Promise.withResolvers<undefined>();
+			const session = await logInWithRefresh({
+				handleRefresh: async () => {
+					refreshStarted.resolve(undefined);
+					await loggedOut.promise;
+					return createTokenResponse("refresh-1");
+				},
+			});
+
+			session.makeRefreshDue();
+			const pendingResponse = session.fetchWithSession();
+			await refreshStarted.promise;
+			await session.logOut();
+			loggedOut.resolve(undefined);
+
+			expect((await pendingResponse).status).toBe(302);
+			expect(session.countSessions()).toBe(0);
+		});
+
+		it("ends the session after a fixed time without a refresh token", async () => {
+			const session = await logInWithRefresh({ issueRefreshToken: false });
+
+			session.makeRefreshDue();
+			expect((await session.fetchWithSession()).status).toBe(200);
+
+			session.expire();
+			expect((await session.fetchWithSession()).status).toBe(302);
+		});
+
+		it("does not reuse a refresh token that another request just replaced", async () => {
+			const usedTokens: (string | null)[] = [];
+			const session = await logInWithRefresh({
+				handleRefresh: async (refreshToken) => {
+					usedTokens.push(refreshToken);
+					return createTokenResponse("refresh-1");
+				},
+			});
+			session.makeRefreshDue();
+
+			const sessionRead = Promise.withResolvers<undefined>();
+			const otherRequestDone = Promise.withResolvers<undefined>();
+			const { getSession } = session.sessions;
+			vi.spyOn(session.sessions, "getSession").mockImplementationOnce(
+				async (...args) => {
+					const outdatedSession = await getSession(...args);
+					sessionRead.resolve(undefined);
+					await otherRequestDone.promise;
+					return outdatedSession;
+				},
+			);
+
+			const slowResponse = session.fetchWithSession();
+			await sessionRead.promise;
+			expect((await session.fetchWithSession()).status).toBe(200);
+			otherRequestDone.resolve(undefined);
+
+			expect((await slowResponse).status).toBe(200);
+			expect(usedTokens).toEqual(["refresh-0"]);
+		});
 	});
 
 	it("handles invalid sessions", async () => {
@@ -787,7 +1001,7 @@ describe("createServer", () => {
 		expect(response.headers.get("cookie")).toBe("sid=s%3Aabc%2Bd%3B");
 	});
 
-	it("lets the session cookie outlive the renewable database session", async () => {
+	it("lets the session cookie outlive the database session", async () => {
 		const { sessionCookie } = await loginToUpstream(
 			createUpstreamResponse(200, ["sid=1"]),
 		);
