@@ -2,7 +2,6 @@ import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 
 import { serve, type ServerType } from "@hono/node-server";
-import { stringifySetCookie } from "cookie";
 import { Hono } from "hono";
 import * as client from "openid-client";
 import * as setCookieParser from "set-cookie-parser";
@@ -26,12 +25,19 @@ afterAll(async () => {
 	}
 });
 
+// Binding all interfaces can get a port already taken on loopback, which would
+// receive our requests
+const TEST_HOSTNAME = "127.0.0.1";
+
 const startApp = async (app: Hono) => {
 	let server: ServerType;
 	const url = await new Promise<URL>((resolve) => {
-		server = serve({ fetch: app.fetch, port: 0 }, (info) => {
-			resolve(new URL(`http://localhost:${info.port}`));
-		});
+		server = serve(
+			{ fetch: app.fetch, port: 0, hostname: TEST_HOSTNAME },
+			(info) => {
+				resolve(new URL(`http://${TEST_HOSTNAME}:${info.port}`));
+			},
+		);
 	});
 
 	const stop = async (): Promise<void> => {
@@ -61,7 +67,7 @@ const getRedirectLocation = (response: Response) => {
 
 const createForwardAuthRequestHeaders = (url: URL) => ({
 	"x-forwarded-proto": url.protocol.replace(":", ""),
-	"x-forwarded-host": url.hostname,
+	"x-forwarded-host": url.host,
 	"x-forwarded-port": url.port,
 	"x-forwarded-uri": `${url.pathname}${url.search}`,
 });
@@ -71,6 +77,12 @@ const getCookiesFromResponse = (response: Response) =>
 
 const getClientCookieHeader = (cookies: setCookieParser.Cookie[]) =>
 	cookies.map((cookie) => `${cookie.name}=${cookie.value}`).join("; ");
+
+const createUpstreamResponse = (status: number, setCookies: string[]) =>
+	new Response(null, {
+		status,
+		headers: setCookies.map((value): [string, string] => ["Set-Cookie", value]),
+	});
 
 type SimpleRequestInit = {
 	headers?: Record<string, string>;
@@ -167,18 +179,10 @@ const createTestServers = async (
 	}
 
 	const server = await createServer({
-		serveOptions: { port: 0 },
+		serveOptions: { port: 0, hostname: TEST_HOSTNAME },
 		getHostConfig: async () => ({
 			getUpstreamCookies: async () =>
-				new Response("", {
-					headers: {
-						"Set-Cookie": stringifySetCookie({
-							name: "test-cookie",
-							value: "test-value",
-							expires: new Date(),
-						}),
-					},
-				}),
+				createUpstreamResponse(200, ["test-cookie=test-value"]),
 			validateUpstreamSession: async () => true,
 		}),
 		oidcOptions: {
@@ -261,12 +265,10 @@ describe("createServer", () => {
 			code_challenge_method: "S256",
 		});
 		expect(location.searchParams.get("code_challenge")).toMatch(/^[\w-]{43}$/);
-		expect(location.searchParams.get("state")).toBeDefined();
 	});
 
 	const completeOauth2Flow = async (
 		testServerImpl: Awaited<ReturnType<typeof createTestServers>>,
-		authorizeInit: SimpleRequestInit,
 	) => {
 		const initialResponse = await testServerImpl.fetchForwardAuth();
 		const authResponse = await fetch(getRedirectLocation(initialResponse), {
@@ -278,12 +280,10 @@ describe("createServer", () => {
 			authorizeResponse: await testServerImpl.fetchForwardAuth(
 				getRedirectLocation(authResponse),
 				{
-					...authorizeInit,
 					headers: {
 						cookie: getClientCookieHeader(
 							getCookiesFromResponse(initialResponse),
 						),
-						...authorizeInit.headers,
 					},
 				},
 			),
@@ -292,17 +292,18 @@ describe("createServer", () => {
 
 	const completeOauth2FlowWithServers = async (
 		testServerImpl: Awaited<ReturnType<typeof createTestServers>>,
-	) => (await completeOauth2Flow(testServerImpl, {})).authorizeResponse;
+	) => (await completeOauth2Flow(testServerImpl)).authorizeResponse;
 
-	const completeOauth2FlowWithPkceCookie = async (
-		mapPkceCookie: (cookie: setCookieParser.Cookie) => setCookieParser.Cookie[],
+	const completeOauth2FlowWithReplacedCookie = async (
+		name: string,
+		replaceCookie: (cookie: setCookieParser.Cookie) => setCookieParser.Cookie[],
 	) => {
 		const initialResponse = await testServers.fetchForwardAuth();
 		const authResponse = await fetch(getRedirectLocation(initialResponse), {
 			redirect: "manual",
 		});
 		const cookies = getCookiesFromResponse(initialResponse).flatMap((cookie) =>
-			cookie.name === "pkce" ? mapPkceCookie(cookie) : [cookie],
+			cookie.name === name ? replaceCookie(cookie) : [cookie],
 		);
 		return testServers.fetchForwardAuth(getRedirectLocation(authResponse), {
 			headers: { cookie: getClientCookieHeader(cookies) },
@@ -310,7 +311,10 @@ describe("createServer", () => {
 	};
 
 	it("returns an error if the PKCE verifier cookie is missing", async () => {
-		const response = await completeOauth2FlowWithPkceCookie(() => []);
+		const response = await completeOauth2FlowWithReplacedCookie(
+			"pkce",
+			() => [],
+		);
 		expect(response.status).toBe(400);
 		expect(await response.text()).toBe(
 			"Invalid state or missing code. Please try again.",
@@ -318,9 +322,10 @@ describe("createServer", () => {
 	});
 
 	it("returns an error if the PKCE verifier does not match the challenge", async () => {
-		const response = await completeOauth2FlowWithPkceCookie((cookie) => [
-			{ ...cookie, value: "x".repeat(43) },
-		]);
+		const response = await completeOauth2FlowWithReplacedCookie(
+			"pkce",
+			(cookie) => [{ ...cookie, value: "x".repeat(43) }],
+		);
 		expect(response.status).toBe(401);
 		expect(await response.text()).toBe("Error: invalid_grant");
 	});
@@ -372,13 +377,12 @@ describe("createServer", () => {
 	});
 
 	it("returns an error if the state does not match", async () => {
-		const { authorizeResponse } = await completeOauth2Flow(testServers, {
-			headers: {
-				cookie: "state=invalid_state;",
-			},
-		});
-		expect(authorizeResponse.status).toBe(400);
-		expect(await authorizeResponse.text()).toBe(
+		const response = await completeOauth2FlowWithReplacedCookie(
+			"state",
+			(cookie) => [{ ...cookie, value: "invalid_state" }],
+		);
+		expect(response.status).toBe(400);
+		expect(await response.text()).toBe(
 			"Invalid state or missing code. Please try again.",
 		);
 	});
@@ -393,7 +397,6 @@ describe("createServer", () => {
 
 		const { authorizeResponse } = await completeOauth2Flow(
 			testServersWithUpstreamError,
-			{},
 		);
 
 		expect(authorizeResponse.status).toBe(502);
@@ -411,7 +414,6 @@ describe("createServer", () => {
 
 		const { authorizeResponse } = await completeOauth2Flow(
 			testServersWithUpstreamError,
-			{},
 		);
 
 		expect(authorizeResponse.status).toBe(502);
@@ -419,27 +421,17 @@ describe("createServer", () => {
 	});
 
 	it("handles upstream revalidation", async () => {
+		let upstreamSessionValid = true;
 		const testServersWithUpstreamError = await createTestServers({
 			getHostConfig: async () => ({
 				getUpstreamCookies: async () =>
-					new Response("", {
-						headers: {
-							"Set-Cookie": stringifySetCookie({
-								name: "test-cookie",
-								value: "test-value",
-								expires: new Date(),
-							}),
-						},
-					}),
-				// Simulate an upstream session validation error
-				validateUpstreamSession: async () => false,
+					createUpstreamResponse(200, ["test-cookie=test-value"]),
+				validateUpstreamSession: async () => upstreamSessionValid,
 			}),
 		});
 
-		// This passes because everything else is the same as the happy path
 		const { authorizeResponse } = await completeOauth2Flow(
 			testServersWithUpstreamError,
-			{},
 		);
 
 		const sessionCookie = getCookiesFromResponse(authorizeResponse).find(
@@ -448,14 +440,14 @@ describe("createServer", () => {
 		expectToBeNotNullish(sessionCookie);
 		const sessionId = encodeSessionToken(sessionCookie.value);
 
-		// The session row exists after authenticating
 		expect(
 			testServersWithUpstreamError.db
 				.prepare("SELECT id FROM session WHERE id = ?")
 				.get(sessionId),
 		).toBeDefined();
 
-		// But revalidating the session when making a normal forward-auth request fails
+		upstreamSessionValid = false;
+
 		const finalResponse = await testServersWithUpstreamError.fetchForwardAuth(
 			undefined,
 			{
@@ -477,7 +469,7 @@ describe("createServer", () => {
 	});
 
 	it("handles invalid sessions", async () => {
-		const { authorizeResponse } = await completeOauth2Flow(testServers, {});
+		const { authorizeResponse } = await completeOauth2Flow(testServers);
 		const cookies = getCookiesFromResponse(authorizeResponse);
 
 		const sessionCookie = cookies.find((cookie) => cookie.name === "session");
@@ -509,7 +501,7 @@ describe("createServer", () => {
 	});
 
 	it("successfully verifies an oauth2 token, authorizes a forward-auth response, and logs out", async () => {
-		const { authorizeResponse } = await completeOauth2Flow(testServers, {});
+		const { authorizeResponse } = await completeOauth2Flow(testServers);
 		const tokenRequest = testServers.getTokenRequest();
 		expectToBeNotNullish(tokenRequest);
 		expect(tokenRequest.get("grant_type")).toBe("authorization_code");
@@ -529,8 +521,7 @@ describe("createServer", () => {
 		expect(finalResponse.status).toBe(200);
 		expect(await finalResponse.text()).toBe("OK");
 
-		// We should also have any cookies from the mock `validateUpstreamSession`
-		// response. These will be copied by Traefik to the actual origin request
+		// Traefik copies this header to the upstream request
 		const upstreamCookies = finalResponse.headers.get("cookie");
 		expect(upstreamCookies).toBe("test-cookie=test-value");
 
@@ -540,14 +531,12 @@ describe("createServer", () => {
 		expectToBeNotNullish(sessionCookie);
 		const sessionId = encodeSessionToken(sessionCookie.value);
 
-		// The session row exists while logged in
 		expect(
 			testServers.db
 				.prepare("SELECT id FROM session WHERE id = ?")
 				.get(sessionId),
 		).toBeDefined();
 
-		// 5. Log out
 		const logoutResponse = await testServers.fetchForwardAuth(
 			new URL("/oauth2/logout", testServers.server.url),
 			{
@@ -571,4 +560,212 @@ describe("createServer", () => {
 				.get(sessionId),
 		).toBeUndefined();
 	});
+
+	it.each([
+		["https", "whoami.example.com", "443", "whoami.example.com"],
+		["http", "[::1]:8080", "8080", "[::1]:8080"],
+		["http", "[::1]", "8080", "[::1]:8080"],
+	])(
+		"builds the callback URL for %s, host %s, port %s",
+		async (proto, host, port, expectedHost) => {
+			const response = await testServers.fetchForwardAuth(undefined, {
+				headers: {
+					"x-forwarded-proto": proto,
+					"x-forwarded-host": host,
+					"x-forwarded-port": port,
+				},
+			});
+			expect(
+				getRedirectLocation(response).searchParams.get("redirect_uri"),
+			).toBe(`${proto}://${expectedHost}/oauth2/callback`);
+		},
+	);
+
+	it("looks up the host config without the port", async () => {
+		const hosts: string[] = [];
+		const servers = await createTestServers({
+			getHostConfig: async (host) => {
+				hosts.push(host);
+				return {
+					getUpstreamCookies: async () => createUpstreamResponse(200, []),
+					validateUpstreamSession: async () => true,
+				};
+			},
+		});
+		const { authorizeResponse } = await completeOauth2Flow(servers);
+		await servers.fetchForwardAuth(undefined, {
+			headers: {
+				cookie: getClientCookieHeader(
+					getCookiesFromResponse(authorizeResponse),
+				),
+			},
+		});
+		expect(hosts).toEqual([TEST_HOSTNAME, TEST_HOSTNAME]);
+	});
+
+	it("does not accept a session on another host", async () => {
+		const validatedHosts: string[] = [];
+		const servers = await createTestServers({
+			getHostConfig: async (host) => ({
+				getUpstreamCookies: async () => createUpstreamResponse(200, ["sid=1"]),
+				validateUpstreamSession: async () => {
+					validatedHosts.push(host);
+					return true;
+				},
+			}),
+		});
+		const { authorizeResponse } = await completeOauth2Flow(servers);
+		const cookie = getClientCookieHeader(
+			getCookiesFromResponse(authorizeResponse),
+		);
+
+		const otherHostResponse = await servers.fetchForwardAuth(
+			new URL("https://other.example.com"),
+			{ headers: { cookie, "x-forwarded-port": "443" } },
+		);
+		expect(otherHostResponse.status).toBe(302);
+		expect(otherHostResponse.headers.get("cookie")).toBeNull();
+		expect(validatedHosts).not.toContain("other.example.com");
+
+		const sameHostResponse = await servers.fetchForwardAuth(undefined, {
+			headers: { cookie },
+		});
+		expect(sameHostResponse.status).toBe(200);
+	});
+
+	it("sets cookies that survive redirects from a cross-site provider", async () => {
+		const { initialResponse, authorizeResponse } =
+			await completeOauth2Flow(testServers);
+		const cookies = [
+			...getCookiesFromResponse(initialResponse),
+			...getCookiesFromResponse(authorizeResponse),
+		];
+		expect(cookies.map(({ name }) => name)).toEqual(
+			expect.arrayContaining(["state", "pkce", "session"]),
+		);
+		expect(new Set(cookies.map(({ sameSite }) => sameSite))).toEqual(
+			new Set(["Lax"]),
+		);
+	});
+
+	const loginToUpstream = async (
+		upstreamResponse: Response,
+		validateUpstreamSession = async (_headers: HeadersInit) => true,
+	) => {
+		const servers = await createTestServers({
+			getHostConfig: async () => ({
+				getUpstreamCookies: async () => upstreamResponse,
+				validateUpstreamSession,
+			}),
+		});
+		const { authorizeResponse } = await completeOauth2Flow(servers);
+		const cookies = getCookiesFromResponse(authorizeResponse);
+		return {
+			servers,
+			authorizeResponse,
+			cookies,
+			sessionCookie: cookies.find((cookie) => cookie.name === "session"),
+		};
+	};
+
+	it("applies cookie deletions from the upstream login response", async () => {
+		const { servers, cookies, sessionCookie } = await loginToUpstream(
+			createUpstreamResponse(200, [
+				"sid=old",
+				"sid=new",
+				"temp=1",
+				"temp=; Max-Age=0",
+				"flash=; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+				// Max-Age takes precedence over Expires
+				"kept=1; Max-Age=60; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+				"later=1; Expires=Fri, 01 Jan 2100 00:00:00 GMT",
+				"malformed=1; Expires=invalid",
+			]),
+		);
+		expect(sessionCookie?.maxAge).toBe(60);
+
+		const response = await servers.fetchForwardAuth(undefined, {
+			headers: { cookie: getClientCookieHeader(cookies) },
+		});
+		expect(response.status).toBe(200);
+		expect(response.headers.get("cookie")).toBe(
+			"sid=new; kept=1; later=1; malformed=1",
+		);
+	});
+
+	it.each([
+		["/login", "/"],
+		["/auth/signin", "/auth"],
+	])(
+		"matches cookies without a path set by %s to Path=%s",
+		async (loginPath, defaultPath) => {
+			const upstream = await startApp(
+				new Hono().get(loginPath, () =>
+					createUpstreamResponse(200, [
+						"sid=old",
+						`sid=new; Path=${defaultPath}`,
+						"temp=1",
+						`temp=; Path=${defaultPath}; Max-Age=0`,
+						"other=1",
+						"other=2; Path=/elsewhere",
+					]),
+				),
+			);
+			cleanups.push(upstream.stop);
+
+			const { servers, cookies } = await loginToUpstream(
+				await fetch(new URL(loginPath, upstream.url)),
+			);
+			const response = await servers.fetchForwardAuth(undefined, {
+				headers: { cookie: getClientCookieHeader(cookies) },
+			});
+			expect(response.headers.get("cookie")).toBe("sid=new; other=1; other=2");
+		},
+	);
+
+	it("passes upstream cookie values through without decoding them", async () => {
+		const { servers, cookies } = await loginToUpstream(
+			createUpstreamResponse(200, ["sid=s%3Aabc%2Bd%3B"]),
+		);
+		const response = await servers.fetchForwardAuth(undefined, {
+			headers: { cookie: getClientCookieHeader(cookies) },
+		});
+		expect(response.headers.get("cookie")).toBe("sid=s%3Aabc%2Bd%3B");
+	});
+
+	it("lets the session cookie outlive the renewable database session", async () => {
+		const { sessionCookie } = await loginToUpstream(
+			createUpstreamResponse(200, ["sid=1"]),
+		);
+		expect(sessionCookie?.maxAge).toBe(400 * 24 * 60 * 60);
+	});
+
+	it("accepts an upstream login redirect if the session is valid", async () => {
+		const validatedHeaders: HeadersInit[] = [];
+		const { authorizeResponse, sessionCookie } = await loginToUpstream(
+			createUpstreamResponse(302, ["sid=1"]),
+			async (headers) => {
+				validatedHeaders.push(headers);
+				return true;
+			},
+		);
+		expect(authorizeResponse.status).toBe(302);
+		expect(sessionCookie).toBeDefined();
+		expect(validatedHeaders).toEqual([{ Cookie: "sid=1" }]);
+	});
+
+	it.each([200, 302])(
+		"rejects an upstream login with status %d if the session is invalid",
+		async (status) => {
+			const { authorizeResponse, sessionCookie } = await loginToUpstream(
+				createUpstreamResponse(status, ["sid=anonymous"]),
+				async () => false,
+			);
+			expect(authorizeResponse.status).toBe(502);
+			expect(await authorizeResponse.text()).toBe(
+				`Failed to authenticate with upstream service: ${status}`,
+			);
+			expect(sessionCookie).toBeUndefined();
+		},
+	);
 });

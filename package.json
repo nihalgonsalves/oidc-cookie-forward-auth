@@ -20,7 +20,6 @@
 	"devDependencies": {
 		"@nihalgonsalves/esconfig": "^0.18.2",
 		"@types/node": "^26.6.6",
-		"cookie": "^2.0.2",
 		"lefthook": "^2.2.2",
 		"oxfmt": "^0.80.0",
 		"oxlint": "^1.93.0",

@@ -203,9 +203,6 @@ importers:
       '@types/node':
         specifier: ^26.6.6
         version: 26.6.6
-      cookie:
-        specifier: ^2.0.2
-        version: 2.0.2
       lefthook:
         specifier: ^2.2.2
         version: 2.2.2
@@ -826,10 +823,6 @@ packages:
   chai@6.3.0:
     resolution: {integrity: sha512-XWAtwJ6OHO+tj0EKCs0Y2UamnyOxseZWltU4x2U2wh8g4AigdjwvtUjvLP2tqkA/avxHEtzxNaqGq/YGNwckKg==}
     engines: {node: '>=18'}
-
-  cookie@2.0.2:
-    resolution: {integrity: sha512-SL0cVuEdETEp7pN0FuZb01toc3vnODEfVUCooxG1SJN0yIirh7JMb9X9bvfCFf0vzzbT68RdbKDHYTiWy7a7iw==}
-    engines: {node: '>=22'}
 
   detect-libc@2.1.2:
     resolution: {integrity: sha512-Btj2BOOO83o3WyH59e8MgXsxEQVcarkUOpEYrubB0urwnN10yQ364rsiByU11nZlqWYZm05i/of7io4mzihBtQ==}
@@ -1565,8 +1558,6 @@ snapshots:
   atomic-sleep@1.0.0: {}
 
   chai@6.3.0: {}
-
-  cookie@2.0.2: {}
 
   detect-libc@2.1.2: {}
 

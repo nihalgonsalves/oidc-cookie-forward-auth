@@ -9,7 +9,7 @@ import pino from "pino";
 import * as setCookieParser from "set-cookie-parser";
 import { z } from "zod";
 
-import { SESSION_TTL, type SessionDatabase } from "./db.ts";
+import type { SessionDatabase } from "./db.ts";
 import { generateSessionToken } from "./util.ts";
 
 type OIDCOptions = {
@@ -47,32 +47,79 @@ const defaultCookieOptions = {
 	secure: process.env["NODE_ENV"] === "production",
 	httpOnly: true,
 	path: "/",
-	sameSite: "Strict",
+	// Strict cookies are withheld on the redirects back from an identity provider
+	// on another site, which would break the callback and the redirect after it
+	sameSite: "Lax",
 } satisfies CookieOptions;
 
-const CookieInitSchema = z.object({
-	name: z.string(),
-	value: z.string(),
-	domain: z.string().exactOptional(),
-	path: z.string().exactOptional(),
-	expires: z
-		.union([z.date().transform((d) => d.toISOString()), z.number(), z.string()])
-		.exactOptional(),
-	secure: z.boolean().exactOptional(),
-	sameSite: z
-		.string()
-		.transform((s) => s.toLowerCase())
-		.pipe(z.enum(["strict", "lax", "none"]))
-		.exactOptional(),
-	httpOnly: z.boolean().exactOptional(),
-	partitioned: z.boolean().exactOptional(),
-	maxAge: z.number().exactOptional(),
-});
+const UpstreamCookiesSchema = z.array(
+	z.object({ name: z.string(), value: z.string() }),
+);
 
 const OAUTH_FLOW_TTL = Temporal.Duration.from({ minutes: 10 });
 
+// The database decides when a session expires (and extends it on use), so the
+// browser cookie just has to outlive it. 400 days is the maximum allowed.
+const SESSION_COOKIE_MAX_AGE = Temporal.Duration.from({ hours: 24 * 400 });
+
+const isExpiredCookie = ({ maxAge, expires }: setCookieParser.Cookie) => {
+	if (maxAge !== undefined) {
+		return maxAge <= 0;
+	}
+	return (
+		expires !== undefined &&
+		expires.getTime() <= Temporal.Now.instant().epochMilliseconds
+	);
+};
+
+// https://www.rfc-editor.org/rfc/rfc6265#section-5.1.4
+const getDefaultCookiePath = (response: Response) =>
+	response.url
+		? new URL(".", response.url).pathname.replace(/(?<=.)\/$/, "")
+		: "/";
+
+// Applies Set-Cookie headers in order like a browser would: later cookies replace
+// earlier ones, and already expired cookies are deletions
+const parseUpstreamCookies = (response: Response): setCookieParser.Cookie[] => {
+	const defaultPath = getDefaultCookiePath(response);
+	const cookies = new Map<string, setCookieParser.Cookie>();
+	for (const cookie of setCookieParser.parseSetCookie(
+		response.headers.getSetCookie(),
+		// Values are sent back to the upstream as is
+		{ decodeValues: false },
+	)) {
+		const path = cookie.path?.startsWith("/") ? cookie.path : defaultPath;
+		const key = JSON.stringify([cookie.name, cookie.domain, path]);
+		cookies.delete(key);
+		if (!isExpiredCookie(cookie)) {
+			cookies.set(key, cookie);
+		}
+	}
+	return [...cookies.values()];
+};
+
 const getCookieHeader = (cookies: { name: string; value: string }[]) =>
 	cookies.map((cookie) => `${cookie.name}=${cookie.value}`).join("; ");
+
+const loginToUpstream = async (
+	hostConfig: HostConfig,
+): Promise<setCookieParser.Cookie[]> => {
+	const response = await hostConfig.getUpstreamCookies();
+	const cookies = parseUpstreamCookies(response);
+
+	// Login forms often respond with the same status on success and failure, so
+	// check that the session works
+	if (
+		response.status >= 400 ||
+		!(await hostConfig.validateUpstreamSession({
+			Cookie: getCookieHeader(cookies),
+		}))
+	) {
+		throw new Error(String(response.status));
+	}
+
+	return cookies;
+};
 
 export const createServer = async ({
 	getHostConfig,
@@ -143,10 +190,11 @@ export const createServer = async ({
 
 			const token = generateSessionToken();
 
-			let upstreamResponse: Response;
+			let cookies: setCookieParser.Cookie[];
 			try {
-				const hostConfig = await getHostConfig(forwardedUrl.host);
-				upstreamResponse = await hostConfig.getUpstreamCookies();
+				cookies = await loginToUpstream(
+					await getHostConfig(forwardedUrl.hostname),
+				);
 			} catch (error) {
 				return c.text(
 					`Failed to authenticate with upstream service: ${error instanceof Error ? error.message : "Unknown Error"}`,
@@ -154,26 +202,16 @@ export const createServer = async ({
 				);
 			}
 
-			if (!upstreamResponse.ok) {
-				return c.text(
-					`Failed to authenticate with upstream service: ${upstreamResponse.status}`,
-					502,
-				);
-			}
-
-			const cookies = setCookieParser.parseSetCookie(
-				upstreamResponse.headers.getSetCookie(),
-			);
-
 			const maxAge = Math.min(
 				...cookies.map((cookie) => cookie.maxAge ?? Infinity),
-				SESSION_TTL.total("seconds"),
+				SESSION_COOKIE_MAX_AGE.total("seconds"),
 			);
 
-			db.createSession(
+			db.createSession({
 				token,
-				JSON.stringify(cookies.map((cookie) => CookieInitSchema.parse(cookie))),
-			);
+				host: forwardedUrl.hostname,
+				upstreamCookies: JSON.stringify(UpstreamCookiesSchema.parse(cookies)),
+			});
 
 			setCookie(c, SESSION_COOKIE_NAME, token, {
 				...mergedCookieOptions,
@@ -207,7 +245,6 @@ export const createServer = async ({
 			if (e instanceof client.ClientError && e.code === "OAUTH_TIMEOUT") {
 				return c.text("Error: identity provider timed out", 504);
 			}
-			// Parse error
 			return c.text(
 				`An unexpected error occurred: ${e instanceof Error ? e.message : "Unknown"}`,
 				500,
@@ -221,21 +258,24 @@ export const createServer = async ({
 			return redirectToAuth(c, forwardedUrl);
 		}
 
-		const session = db.validateSessionToken(sessionToken);
+		const session = db.validateSessionToken(
+			sessionToken,
+			forwardedUrl.hostname,
+		);
 		if (session === null) {
 			deleteCookie(c, SESSION_COOKIE_NAME, mergedCookieOptions);
 			return redirectToAuth(c, forwardedUrl);
 		}
 
-		const cookies = z
-			.array(CookieInitSchema)
-			.parse(JSON.parse(session.upstreamCookies));
+		const cookies = UpstreamCookiesSchema.parse(
+			JSON.parse(session.upstreamCookies),
+		);
 
 		const headers = {
 			Cookie: getCookieHeader(cookies),
 		};
 
-		const hostConfig = await getHostConfig(forwardedUrl.host);
+		const hostConfig = await getHostConfig(forwardedUrl.hostname);
 		if (!(await hostConfig.validateUpstreamSession(headers))) {
 			deleteCookie(c, SESSION_COOKIE_NAME, mergedCookieOptions);
 			db.invalidateSession(sessionToken);
@@ -297,7 +337,9 @@ export const createServer = async ({
 			return c.text("Invalid forward-auth request", 400);
 		}
 
-		const forwardedUrl = new URL(`${proto}://${host}:${port}${path}`);
+		// x-forwarded-host may already include the port, like the Host header
+		const authority = /:\d+$/.test(host) ? host : `${host}:${port}`;
+		const forwardedUrl = new URL(`${proto}://${authority}${path}`);
 
 		if (forwardedUrl.pathname === callbackPath) {
 			return handleCallback(c, forwardedUrl);
@@ -312,7 +354,7 @@ export const createServer = async ({
 
 			return c.body(
 				`Logged out successfully. Go to ${forwardedUrl.origin} to log in again.`,
-				// cannot return OK to forward-auth here, so use 401 even though it isn't appropriate
+				// A 2xx would make forward-auth let the request through, so use 401
 				401,
 				{ "Clear-Site-Data": '"cookies"' },
 			);
@@ -324,7 +366,9 @@ export const createServer = async ({
 	let server: ServerType;
 	const url = await new Promise<URL>((resolve) => {
 		server = serve({ fetch: app.fetch, ...serveOptions }, (info) => {
-			resolve(new URL(`http://localhost:${info.port}`));
+			resolve(
+				new URL(`http://${serveOptions.hostname ?? "localhost"}:${info.port}`),
+			);
 		});
 	});
 

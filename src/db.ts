@@ -12,12 +12,13 @@ const SessionRowSchema = z.object({
 const CREATE_SESSION_TABLE_SQL = `
 	CREATE TABLE IF NOT EXISTS session (
 		id TEXT NOT NULL PRIMARY KEY,
+		host TEXT NOT NULL,
 		expires_at INTEGER NOT NULL,
 		upstream_cookies TEXT NOT NULL
 	);
 `;
 
-export const SESSION_TTL = Temporal.Duration.from({ hours: 24 * 30 });
+const SESSION_TTL = Temporal.Duration.from({ hours: 24 * 30 });
 const SESSION_RENEW_THRESHOLD = Temporal.Duration.from({ hours: 24 * 15 });
 
 const toEpochSeconds = (instant: Temporal.Instant): number =>
@@ -37,10 +38,31 @@ export class SessionDatabase {
 
 	constructor(db: DatabaseSync) {
 		this.#db = db;
+		this.#dropSessionsWithoutHost();
 		this.#db.exec(CREATE_SESSION_TABLE_SQL);
 	}
 
-	createSession = (token: string, upstreamCookies: string): Session => {
+	// Databases from before sessions were bound to a host can't be migrated, as
+	// the host is unknown. Users have to log in again.
+	#dropSessionsWithoutHost = (): void => {
+		const columns = this.#db.prepare("PRAGMA table_info(session)").all();
+		if (
+			columns.length > 0 &&
+			!columns.some((column) => column["name"] === "host")
+		) {
+			this.#db.exec("DROP TABLE session");
+		}
+	};
+
+	createSession = ({
+		token,
+		host,
+		upstreamCookies,
+	}: {
+		token: string;
+		host: string;
+		upstreamCookies: string;
+	}): Session => {
 		const sessionId = encodeSessionToken(token);
 
 		const session: Session = {
@@ -51,22 +73,27 @@ export class SessionDatabase {
 
 		this.#db
 			.prepare(
-				"INSERT INTO session (id, expires_at, upstream_cookies) VALUES (?, ?, ?)",
+				"INSERT INTO session (id, host, expires_at, upstream_cookies) VALUES (?, ?, ?, ?)",
 			)
-			.run(session.id, toEpochSeconds(session.expiresAt), upstreamCookies);
+			.run(
+				session.id,
+				host,
+				toEpochSeconds(session.expiresAt),
+				upstreamCookies,
+			);
 
 		return session;
 	};
 
-	validateSessionToken = (token: string): Session | null => {
+	validateSessionToken = (token: string, host: string): Session | null => {
 		const sessionId = encodeSessionToken(token);
 
 		const row = SessionRowSchema.nullable().parse(
 			this.#db
 				.prepare(
-					"SELECT id, expires_at, upstream_cookies FROM session WHERE id = ?",
+					"SELECT id, expires_at, upstream_cookies FROM session WHERE id = ? AND host = ?",
 				)
-				.get(sessionId) ?? null,
+				.get(sessionId, host) ?? null,
 		);
 
 		if (row == null) {
