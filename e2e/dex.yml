@@ -1,0 +1,27 @@
+issuer: https://dex.idp.test:8443
+
+storage:
+  type: memory
+
+web:
+  http: 0.0.0.0:5556
+
+oauth2:
+  skipApprovalScreen: true
+
+staticClients:
+  - id: e2e-client
+    name: End-to-end tests
+    secret: e2e-secret
+    redirectURIs:
+      - https://app.example.test:8443/oauth2/callback
+      - https://other.example.test:8443/oauth2/callback
+
+enablePasswordDB: true
+
+staticPasswords:
+  - email: admin@example.test
+    # "password"
+    hash: "$2a$10$2b2cU8CPhOTaGrs1HRQuAueS7JTT5ZHsHSzYiFPm1leZck7Mc8T4W"
+    username: admin
+    userID: 08a8684b-db88-4b73-90a9-3cd1661f5466

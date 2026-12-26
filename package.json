@@ -6,6 +6,7 @@
 		"lint": "oxfmt --check && oxlint",
 		"start": "node src/index.ts",
 		"test": "vitest run",
+		"test:e2e": "playwright test",
 		"typecheck": "tsc --noEmit"
 	},
 	"dependencies": {
@@ -19,8 +20,8 @@
 	},
 	"devDependencies": {
 		"@nihalgonsalves/esconfig": "^0.18.2",
+		"@playwright/test": "^1.66.1",
 		"@types/node": "^26.6.6",
-		"cookie": "^2.0.2",
 		"lefthook": "^2.2.2",
 		"oxfmt": "^0.80.0",
 		"oxlint": "^1.93.0",

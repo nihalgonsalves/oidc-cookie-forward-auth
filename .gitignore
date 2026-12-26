@@ -132,3 +132,7 @@ dist
 # Vite logs files
 vite.config.js.timestamp-*
 vite.config.ts.timestamp-*
+
+# End-to-end tests
+/e2e/.certs/
+/test-results/
