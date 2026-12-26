@@ -10,6 +10,8 @@ RUN npm install --global "$(node -p 'require("./package.json").packageManager.sp
 
 RUN pnpm install --prod --frozen-lockfile
 
+RUN mkdir -p /empty
+
 FROM gcr.io/distroless/nodejs26-debian13:nonroot@sha256:1999add58ac3e8267655ac284abb7a518edd4bc39c2d41fa77beb50844421661
 
 WORKDIR /app
@@ -18,6 +20,8 @@ COPY --from=builder /app/node_modules /app/node_modules
 COPY ./package.json /app/package.json
 COPY ./tsconfig.json /app/tsconfig.json
 COPY ./src /app/src
+# new named volumes inherit this ownership, so that nonroot can write to them
+COPY --from=builder --chown=nonroot:nonroot /empty /var/lib/oidc/db
 
 ENV NODE_ENV=production
 
@@ -29,12 +33,14 @@ HEALTHCHECK --interval=5s --timeout=3s \
 # - /app – application source (.ts, type-stripped at runtime) + node_modules
 # - /var/lib/oidc/config – per-host config files imported dynamically by src/index.ts
 # - net, naturally
-# NOTE: SQLITE_PATH not implemented/checked by node:sqlite
+# - /var/lib/oidc/db – SQLite database directory (incl. journal files), SQLITE_PATH must be inside it
 ENTRYPOINT [ \
   "/nodejs/bin/node", \
   "--permission", \
   "--allow-fs-read=/app", \
   "--allow-fs-read=/var/lib/oidc/config", \
+  "--allow-fs-read=/var/lib/oidc/db", \
+  "--allow-fs-write=/var/lib/oidc/db", \
   "--allow-net", \
   "src/index.ts" \
 ]
