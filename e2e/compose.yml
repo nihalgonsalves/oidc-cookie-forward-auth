@@ -32,7 +32,7 @@ services:
       retries: 30
 
   dex-db:
-    image: postgres:18-alpine
+    image: postgres:19-alpine
     environment:
       POSTGRES_PASSWORD: postgres
     tmpfs:
